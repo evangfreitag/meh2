@@ -31,13 +31,27 @@ def auc_all_columns(df, label_col, max_rows=500_000, smoothing=20):
 
     if dtypes[label_col] == "string":
         text = F.lower(F.trim(quote(label_col)))
-        label = F.when(text.isin("1", "true", "t", "y", "yes"), 1.0).when(text.isin("0", "false", "f", "n", "no"), 0.0)
+        value_counts = df.groupBy(text.alias("v")).count().filter(F.col("v").isNotNull()).orderBy("count").collect()
+        values = [r["v"] for r in value_counts]
+        true_values = ["1", "1.0", "true", "t", "y", "yes"]
+        false_values = ["0", "0.0", "false", "f", "n", "no"]
+        if all(v in true_values + false_values for v in values):
+            label = F.when(text.isin(*true_values), 1.0).when(text.isin(*false_values), 0.0)
+        elif len(values) == 2:
+            positive = values[0]
+            print(f"label '{label_col}': treating '{positive}' as 1 (the rarer value) and '{values[1]}' as 0")
+            label = F.when(text.isNull(), F.lit(None)).when(text == positive, 1.0).otherwise(0.0)
+        else:
+            raise ValueError(f"Label '{label_col}' needs exactly two values, found: {values[:10]}")
     else:
         label = quote(label_col).cast("double")
 
     base = df.select(label.alias("label"), *[nan_to_null(c) for c in feature_cols])
     base = base.filter(F.col("label").isin(0.0, 1.0))
     n_rows = base.count()
+    if n_rows == 0:
+        seen = [r[0] for r in df.select(quote(label_col)).distinct().limit(10).collect()]
+        raise ValueError(f"No rows with a usable 0/1 label in '{label_col}'. Values seen: {seen}")
     if n_rows > max_rows:
         base = base.sample(fraction=max_rows / n_rows, seed=0)
     base = base.withColumn("fold", (F.rand(seed=1) < 0.5).cast("int")).cache()
@@ -105,7 +119,7 @@ def auc_all_columns(df, label_col, max_rows=500_000, smoothing=20):
     per_col = per_col.select(
         "column",
         (F.col("P") + F.col("N")).alias("n_used"),
-        F.when(F.col("P") * F.col("N") > 0, F.col("U") / (F.col("P") * F.col("N"))).alias("auc"),
+        (F.col("U") / F.when(F.col("P") * F.col("N") > 0, F.col("P") * F.col("N"))).alias("auc"),
     )
 
     out = stats_df.join(per_col, on="column", how="left")
