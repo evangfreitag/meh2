@@ -1,30 +1,46 @@
-import numpy as np
 import pandas as pd
+from pyspark.sql import functions as F
 
 
-def combine_auc_tables(rank, tree, strong_cutoff=0.54):
-    combined = rank[["column", "kind", "n_used", "null_rate", "strength"]].merge(
-        tree[["column", "tree_auc"]], on="column", how="outer"
-    )
-    combined = combined.rename(columns={"strength": "rank_strength"})
-    combined["best"] = combined[["rank_strength", "tree_auc"]].max(axis=1)
-    combined["best_from"] = np.where(combined["tree_auc"] > combined["rank_strength"].fillna(0), "tree", "rank")
-
-    best = combined["best"].round(6)
-    combined["group"] = np.select(
-        condlist=[best >= strong_cutoff, best > 0.5],
-        choicelist=["strong", "weak"],
-        default="flat",
-    )
-    combined = combined.sort_values(by="best", ascending=False, na_position="last")
-    print(combined["group"].value_counts().to_string())
-    return combined
+def quote(c):
+    return F.col("`" + c.replace("`", "``") + "`")
 
 
-combined = combine_auc_tables(rank=final, tree=tree)
+def empty_or_constant_columns(df):
+    dtypes = dict(df.dtypes)
+    cols = [c for c in df.columns if not dtypes[c].startswith("map")]
+    safe = {c: f"c{i}" for i, c in enumerate(cols)}
 
-strong = combined[combined["group"] == "strong"]    # best >= 0.54
-weak = combined[combined["group"] == "weak"]        # 0.5 < best < 0.54
-flat = combined[combined["group"] == "flat"]        # best is 0.5 (or no score at all)
+    def cleaned(c):
+        if dtypes[c] == "string":
+            return F.when(F.trim(quote(c)) == "", F.lit(None)).otherwise(quote(c))
+        if dtypes[c] in ("float", "double"):
+            return F.when(F.isnan(quote(c)), F.lit(None)).otherwise(quote(c))
+        return quote(c)
 
-display(strong)
+    exprs = [F.count(F.lit(1)).alias("n_rows")]
+    for c in cols:
+        exprs.append(F.sum(cleaned(c).isNull().cast("int")).alias(f"{safe[c]}__nulls"))
+        exprs.append(F.countDistinct(cleaned(c)).alias(f"{safe[c]}__distinct"))
+    stats = df.agg(*exprs).first().asDict()
+
+    n_rows = stats["n_rows"]
+    rows = []
+    for c in cols:
+        n_null = stats[f"{safe[c]}__nulls"] or 0
+        n_distinct = stats[f"{safe[c]}__distinct"]
+        if n_null == n_rows:
+            reason = "all null"
+        elif n_distinct == 1 and n_null == 0:
+            reason = "constant"
+        elif n_distinct == 1:
+            reason = "constant plus nulls"
+        else:
+            continue
+        rows.append((c, dtypes[c], n_rows, n_null, n_distinct, reason))
+    return pd.DataFrame(rows, columns=["column", "dtype", "n_rows", "n_null", "n_distinct", "reason"])
+
+
+dead = empty_or_constant_columns(df=df)
+display(dead.sort_values(by="reason"))
+print(dead["reason"].value_counts().to_string())
