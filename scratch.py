@@ -1,35 +1,23 @@
-def compare_banded(groups, X_train, X_valid, y_train, y_valid, is_cat, band_size=15):
-    ordered = []
-    for cols in groups.values():
-        ordered += [c for c in cols if c in X_train.columns and c not in ordered]
+Variable Ranking
 
-    sets = []
-    boundary = 0
-    for name, cols in groups.items():
-        boundary += len([c for c in cols if c in X_train.columns])
-        sets.append(("cumulative", f"through end of {name}", ordered[:boundary]))
-    for end in range(band_size, len(ordered), band_size):
-        sets.append(("cumulative", f"first {end}", ordered[:end]))
-    sets.append(("cumulative", f"all {len(ordered)}", ordered))
+column: the variable name.
+kind: numeric (numbers, booleans, dates), categorical (text), or skipped (a type that couldn't be scored, like a list).
+n_used: how many rows had a value for that column and went into its rank score.
+null_rate: the share of rows where the column is empty. Blank text counts as empty.
+rank_strength: the single-column AUC. 0.5 means no signal and 1.0 means perfect separation. Numeric columns are flipped if needed so a strongly inverse column also scores above 0.5. Text columns are scored by out-of-sample category averages, so IDs can't cheat.
+tree_auc: the validation AUC of a small boosted tree fit on that one column. It catches nonlinear patterns and "the field being empty is the signal," which rank_strength misses.
+best: the higher of rank_strength and tree_auc.
+best_from: which of the two produced best (rank or tree).
+group: strong means best is 0.54 or higher, weak means between 0.5 and 0.54, and flat means 0.5 or no score.
 
-    for name, cols in groups.items():
-        cols = [c for c in cols if c in X_train.columns]
-        for start in range(0, len(cols), band_size):
-            sets.append(("band alone", f"{name} {start + 1} to {min(start + band_size, len(cols))}", cols[start:start + band_size]))
+Empty or Constant
 
-    rows = []
-    for kind, name, cols in sets:
-        if not cols:
-            continue
-        model, auc = fit_and_score(columns=cols, X_train=X_train, X_valid=X_valid, y_train=y_train, y_valid=y_valid, is_cat=is_cat)
-        rows.append((kind, name, len(cols), auc))
-        print(f"{kind}: {name} ({len(cols)} columns) AUC {auc:.3f}")
-    return pd.DataFrame(rows, columns=["kind", "set", "n_features", "valid_auc"]).drop_duplicates(subset=["kind", "n_features", "valid_auc"])
+dtype: the column's data type.
+n_rows, n_null, n_distinct: total rows, empty rows, and distinct non-empty values.
+reason: all null, constant (one value everywhere), or constant plus nulls (one value where filled in, empty elsewhere).
 
+Feature Sets and Cumulative Curve
 
-banded = compare_banded(
-    groups={"strong": strong_cols, "weak": weak_cols, "flat": flat_cols},
-    X_train=X_train, X_valid=X_valid, y_train=y_train, y_valid=y_valid, is_cat=is_cat,
-    band_size=15,
-)
-display(banded)
+set: which variables the model was allowed to see (strong, weak, flat, or a combination). For the curve, it's the first N variables in order.
+n_features: how many variables were in that set.
+valid_auc: the AUC of a boosted model fit on only those variables and scored on your validation set.
